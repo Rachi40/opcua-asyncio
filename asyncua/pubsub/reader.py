@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from collections.abc import Iterable
 from typing import TYPE_CHECKING, Literal, Self
 
 from ..common import instantiate_util
@@ -25,6 +24,7 @@ from ..common.node import Node
 from ..common.utils import Buffer
 from ..ua.node_ids import NodeIds
 from ..ua.object_ids import ObjectIds
+from ..ua.uaerrors import UaError
 from ..ua.uaprotocol_auto import (
     BrokerDataSetReaderTransportDataType,
     BrokerTransportQualityOfService,
@@ -82,6 +82,7 @@ logger = logging.getLogger(__name__)
 
 _SEQ_MODULUS_UADP = 0x10000
 _SEQ_MODULUS_JSON = 0x100000000
+_REJECTS_BEFORE_SEQ_RESET = 16
 
 
 def classify_sequence(sequence: int, last: int | None, modulus: int) -> Literal["new", "duplicate", "old", "invalid"]:
@@ -166,6 +167,7 @@ class DataSetReader(PubSubInformationModel):
         self._task: asyncio.Task[None] | None = None
         self.timeout_ev: asyncio.Event | None = None
         self._seq_state: dict[tuple[str, int], int] = {}
+        self._seq_rejects: dict[tuple[str, int], int] = {}
 
     @classmethod
     def new_json(
@@ -302,10 +304,13 @@ class DataSetReader(PubSubInformationModel):
         key = (publisher_id, int(writer_id))
         verdict = classify_sequence(sequence, self._seq_state.get(key), modulus)
         if verdict == "invalid":
-            # the stream cannot be resynchronized by sequence arithmetic, discard the
-            # record so the next message is accepted again (cf. Part 14 §7.2.3)
             self._seq_state.pop(key, None)
         if verdict != "new":
+            rejected = self._seq_rejects.get(key, 0) + 1
+            if rejected >= _REJECTS_BEFORE_SEQ_RESET:
+                self._seq_state.pop(key, None)
+                rejected = 0
+            self._seq_rejects[key] = rejected
             logger.debug(
                 "%s: dropping %s message from publisher %s, DataSetWriter %s (sequence %s)",
                 self._cfg.Name,
@@ -316,6 +321,7 @@ class DataSetReader(PubSubInformationModel):
             )
             return False
         self._seq_state[key] = sequence
+        self._seq_rejects.pop(key, None)
         return True
 
     async def handle_json_message(self, msg: JsonNetworkMsg) -> bool:
@@ -327,7 +333,6 @@ class DataSetReader(PubSubInformationModel):
             if not self._publisher_matches(ds.PublisherId) or not self._writer_matches(ds.DataSetWriterId):
                 continue
             if ds.RawPayload is None:
-                # keep-alives carry no data but reset the receive timeout (Part 14 §6.2.9.6)
                 if self.timeout_ev is not None:
                     self.timeout_ev.set()
                 continue
@@ -422,7 +427,6 @@ class DataSetReader(PubSubInformationModel):
                 except TimeoutError:
                     missed_timeouts += 1
                     if missed_timeouts == 2:
-                        # Part 14 §7.2.3: discard the records so restarted publishers resume
                         self._seq_state.clear()
                     if not timed_out:
                         timed_out = True
@@ -441,6 +445,7 @@ class DataSetReader(PubSubInformationModel):
 
     async def start(self) -> None:
         self._seq_state.clear()
+        self._seq_rejects.clear()
         self.timeout_ev = asyncio.Event()
         self._task = asyncio.create_task(self._timeout_task())
 
@@ -572,10 +577,11 @@ class ReaderGroup(PubSubInformationModel):
             await reader._init_information_model(self._node, self._server)
 
     async def _handle_payload(self, reader: DataSetReader, msg: UadpNetworkMessage, index: int) -> bool:
-        assert isinstance(msg.Payload, Iterable)
-        payload = msg.Payload[index]
+        payload_list = msg.Payload
+        if not isinstance(payload_list, list):
+            raise UaError(f"Reader group {self._cfg.Name}: expected a DataSetMessage payload, got {type(payload_list)}")
+        payload = payload_list[index]
         if isinstance(payload, UadpDataSetKeepAlive):
-            # keep-alives carry no data but reset the receive timeout (Part 14 §6.2.9.6)
             if reader.timeout_ev is not None:
                 reader.timeout_ev.set()
             return True
@@ -598,7 +604,8 @@ class ReaderGroup(PubSubInformationModel):
             writer_group_id = msg.GroupHeader.WriterGroupId
         else:
             writer_group_id = None
-        assert isinstance(msg.Payload, Iterable)
+        if not isinstance(msg.Payload, list):
+            raise UaError(f"Reader group {self._cfg.Name}: expected a DataSetMessage payload, got {type(msg.Payload)}")
         if msg.DataSetPayloadHeader:
             ds_writer_ids = msg.DataSetPayloadHeader
         else:
