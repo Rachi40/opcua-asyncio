@@ -334,3 +334,74 @@ def test_default_extension_object_in_variant() -> None:
         decoded = _decoder(encoding).decode_variant(encoded)
         assert decoded.VariantType is ua.VariantType.ExtensionObject
         assert decoded.Value == ua.ExtensionObject()
+
+
+def _broker_writer_group(queue_name: str | None = None) -> ua.WriterGroupDataType:
+    transport = ua.BrokerWriterGroupTransportDataType()
+    if queue_name is not None:
+        transport.QueueName = queue_name
+    return ua.WriterGroupDataType(Name="G", TransportSettings=transport)
+
+
+def test_allow_subtype_field_encodes_subtype_id_and_roundtrips() -> None:
+    broker_id = ua.NodeId(ua.ObjectIds.BrokerWriterGroupTransportDataType).to_string()
+    group = _broker_writer_group("custom/request")
+
+    compact = _encoder(JsonEncoding.COMPACT).encode_structure(group)
+    assert compact["TransportSettings"] == {"UaTypeId": broker_id, "QueueName": "custom/request"}
+    decoded_compact = _decoder(JsonEncoding.COMPACT).decode_structure(ua.WriterGroupDataType, compact)
+    assert isinstance(decoded_compact.TransportSettings, ua.BrokerWriterGroupTransportDataType)
+    assert decoded_compact.TransportSettings.QueueName == "custom/request"
+
+    verbose = _encoder(JsonEncoding.VERBOSE).encode_structure(group)
+    assert verbose["TransportSettings"]["UaTypeId"] == broker_id
+    decoded_verbose = _decoder(JsonEncoding.VERBOSE).decode_structure(ua.WriterGroupDataType, verbose)
+    assert isinstance(decoded_verbose.TransportSettings, ua.BrokerWriterGroupTransportDataType)
+    assert decoded_verbose.TransportSettings.QueueName == "custom/request"
+
+
+def test_allow_subtype_field_with_declared_type_omits_subtype_id() -> None:
+    group = ua.WriterGroupDataType(Name="G", TransportSettings=ua.WriterGroupTransportDataType())
+    encoded = _encoder(JsonEncoding.VERBOSE).encode_structure(group)
+    assert encoded["TransportSettings"] == {}
+    decoded = _decoder(JsonEncoding.VERBOSE).decode_structure(ua.WriterGroupDataType, encoded)
+    assert type(decoded.TransportSettings) is ua.WriterGroupTransportDataType
+
+
+def test_allow_subtype_field_flat_json_decodes_as_declared_base() -> None:
+    decoded = _decoder().decode_structure(ua.WriterGroupDataType, {"TransportSettings": {"QueueName": "x"}})
+    assert type(decoded.TransportSettings) is ua.WriterGroupTransportDataType
+
+
+def test_allow_subtype_field_unknown_subtype_id_raises() -> None:
+    obj = {"TransportSettings": {"UaTypeId": "s=not_registered"}}
+    with pytest.raises(UaError, match="Unknown DataType"):
+        _decoder().decode_structure(ua.WriterGroupDataType, obj)
+
+
+def test_allow_subtype_field_unrelated_subtype_id_raises() -> None:
+    unrelated = ua.NodeId(ua.ObjectIds.NetworkAddressUrlDataType).to_string()
+    obj = {"TransportSettings": {"UaTypeId": unrelated}}
+    with pytest.raises(UaError, match="not a subtype"):
+        _decoder().decode_structure(ua.WriterGroupDataType, obj)
+
+
+def test_non_reversible_allow_subtype_field_omits_subtype_id() -> None:
+    encoded = _encoder(JsonEncoding.NON_REVERSIBLE).encode_structure(_broker_writer_group("custom/request"))
+    assert "UaTypeId" not in encoded["TransportSettings"]
+    decoded = _decoder(JsonEncoding.NON_REVERSIBLE).decode_structure(ua.WriterGroupDataType, encoded)
+    assert type(decoded.TransportSettings) is ua.WriterGroupTransportDataType
+
+
+def test_connection_address_subtype_roundtrips() -> None:
+    url_id = ua.NodeId(ua.ObjectIds.NetworkAddressUrlDataType).to_string()
+    connection = ua.PubSubConnectionDataType(
+        Name="c",
+        Address=ua.NetworkAddressUrlDataType(NetworkInterface="eth0", Url="opc.udp://224.0.0.1:4840"),
+    )
+    encoded = _encoder().encode_structure(connection)
+    assert encoded["Address"]["UaTypeId"] == url_id
+    decoded = _decoder().decode_structure(ua.PubSubConnectionDataType, encoded)
+    assert isinstance(decoded.Address, ua.NetworkAddressUrlDataType)
+    assert decoded.Address.Url == "opc.udp://224.0.0.1:4840"
+    assert decoded.Address.NetworkInterface == "eth0"

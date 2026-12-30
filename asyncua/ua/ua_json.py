@@ -132,6 +132,16 @@ def _value_type(value_type: Any) -> Any:
     return value_type
 
 
+def _allow_subtype_base(value_type: Any) -> Any | None:
+    """Return the declared base class of an AllowSubtypes field type, or None."""
+    inner = value_type
+    if uatypes.type_is_optional(inner):
+        inner = uatypes.type_from_optional(inner)
+    if uatypes.type_allow_subclass(inner):
+        return uatypes.type_from_allow_subtype(inner)
+    return None
+
+
 def _optional_structure_fields(cls: type[Any]) -> list[dataclasses.Field[Any]]:
     if cls in _PLAIN_STRUCTURE_TYPES:
         return []
@@ -637,6 +647,7 @@ class JsonEncoder:
         return result
 
     def _encode_value_for_type(self, value_type: Any, value: Any) -> Any:
+        subtype_base = _allow_subtype_base(value_type)
         value_type = _value_type(value_type)
         origin = get_origin(value_type)
         if origin is list:
@@ -656,7 +667,12 @@ class JsonEncoder:
         if isinstance(value_type, type) and issubclass(value_type, IntEnum):
             return self._encode_enum(value_type, value)
         if isinstance(value_type, type) and dataclasses.is_dataclass(value_type):
-            return self.encode_structure(value)
+            encoded = self.encode_structure(value)
+            if subtype_base is not None and type(value) is not subtype_base:
+                subtype_id = getattr(value, "data_type", None)
+                if isinstance(subtype_id, NodeId) and self.ctx.encoding is not JsonEncoding.NON_REVERSIBLE:
+                    return {"UaTypeId": self.encode_nodeid(subtype_id), **encoded}
+            return encoded
         raise UaError(f"Cannot JSON encode union field type {value_type}")
 
     def _encode_enum(self, cls: type[IntEnum], value: Any) -> Any:
@@ -1002,6 +1018,15 @@ class JsonDecoder:
             raise UaError(f"Unknown DataType for ExtensionObject: {nodeid}")
         return self.decode_structure(cls, body if body is not None else obj)
 
+    def _allow_subtype_class(self, base: type, obj: dict[str, Any]) -> type:
+        nodeid = self.decode_nodeid(obj.get("UaTypeId", obj.get("TypeId")))
+        cls = _extension_object_class(nodeid)
+        if cls is None:
+            raise UaError(f"Unknown DataType for JSON subtype: {nodeid}")
+        if not issubclass(cls, base):
+            raise UaError(f"JSON subtype {nodeid} is not a subtype of {base.__name__}")
+        return cls
+
     def decode_structure(self, cls: type, obj: dict[str, Any]) -> Any:
         from .uatypes import UaUnion
 
@@ -1113,6 +1138,7 @@ class JsonDecoder:
         return result
 
     def _decode_value_for_type(self, value_type: Any, obj: Any) -> Any:
+        subtype_base = _allow_subtype_base(value_type)
         value_type = _value_type(value_type)
         origin = get_origin(value_type)
         if origin is list:
@@ -1147,6 +1173,8 @@ class JsonDecoder:
         if isinstance(value_type, type) and issubclass(value_type, IntEnum):
             return value_type(_decode_enum_value(obj))
         if isinstance(value_type, type) and dataclasses.is_dataclass(value_type):
+            if subtype_base is not None and isinstance(obj, dict) and ("UaTypeId" in obj or "TypeId" in obj):
+                return self.decode_structure(self._allow_subtype_class(subtype_base, obj), obj)
             return self.decode_structure(value_type, obj)
         raise UaError(f"Cannot JSON decode union field type {value_type}")
 
